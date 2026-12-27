@@ -1,6 +1,7 @@
 package net.activitywatch.android
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,16 +11,31 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.text.InputType
 import android.util.Log
 import android.view.MenuItem
 import android.widget.Button
 import android.widget.CompoundButton
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.appcompat.widget.SwitchCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import net.activitywatch.android.sync.RemoteImportTransport
+import net.activitywatch.android.sync.RemoteUsageWorker
+import net.activitywatch.android.sync.UploadError
+import net.activitywatch.android.sync.uploadError
+import net.activitywatch.android.sync.remoteUsageProgress
+import net.activitywatch.android.sync.readRemoteUsageConfig
+import net.activitywatch.android.sync.remoteUsageConfig
 import java.text.DateFormat
 import java.util.Date
 
@@ -148,18 +164,15 @@ class SyncSettingsActivity : AppCompatActivity() {
             if (result.resultCode == Activity.RESULT_OK) {
                 val uri: Uri = result.data?.data ?: return@registerForActivityResult
 
-                // Only persist the subset of flags the provider actually granted — passing
-                // modes the provider didn't offer causes SecurityException.
+                // SAF mirroring needs both read (list/find) and write (create/truncate/delete).
+                // Reject read-only or write-only grants before releasing the previous working URI.
                 val grantedFlags = result.data?.flags ?: 0
-                val persistableFlags = grantedFlags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-
-                // If no persistable flags were granted at all, the URI won't survive a reboot.
-                // Abort so the previously-working directory config remains intact.
-                if (persistableFlags == 0) {
-                    Log.w(TAG, "Document provider granted no persistable flags — aborting directory update")
-                    Toast.makeText(this, "Could not secure persistent access to selected directory", Toast.LENGTH_SHORT).show()
+                if (!hasReadWritePersistableSafGrant(grantedFlags)) {
+                    Log.w(TAG, "Document provider did not grant both read and write flags ($grantedFlags) — aborting directory update")
+                    Toast.makeText(this, "Selected directory did not grant read and write access", Toast.LENGTH_LONG).show()
                     return@registerForActivityResult
                 }
+                val persistableFlags = REQUIRED_SAF_GRANT_FLAGS
 
                 // Take the NEW grant BEFORE releasing the old one. If takePersistableUriPermission
                 // fails, we abort early so the previously-working grant remains intact.
@@ -211,6 +224,7 @@ class SyncSettingsActivity : AppCompatActivity() {
         tvLastSyncStatus = findViewById(R.id.tv_last_sync_status)
         tvNextSyncStatus = findViewById(R.id.tv_next_sync_status)
         btnChooseDir = findViewById(R.id.btn_choose_sync_dir)
+        findViewById<Button>(R.id.btn_remote_usage_sync).setOnClickListener { showRemoteUsageSettings() }
 
         refreshUI()
 
@@ -231,7 +245,12 @@ class SyncSettingsActivity : AppCompatActivity() {
                 // Suggest a sensible starting location (Downloads if available)
                 putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownloads"))
             }
-            openDocumentTree.launch(intent)
+            try {
+                openDocumentTree.launch(intent)
+            } catch (e: ActivityNotFoundException) {
+                Log.w(TAG, "No document tree picker available on device", e)
+                Toast.makeText(this, "No folder picker available on this device", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -245,6 +264,88 @@ class SyncSettingsActivity : AppCompatActivity() {
         )
         nextSyncRefreshHandler.removeCallbacks(nextSyncRefreshRunnable)
         nextSyncRefreshHandler.postDelayed(nextSyncRefreshRunnable, NEXT_SYNC_REFRESH_INTERVAL_MS)
+    }
+
+    private fun showRemoteUsageSettings() {
+        val (config, progress) = try {
+            readRemoteUsageConfig(remoteUsageConfig(this)) to readRemoteUsageConfig(remoteUsageProgress(this))
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.remote_usage_settings_error, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val url = EditText(this).apply {
+            setHint(R.string.remote_usage_url)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(config?.optString("url").orEmpty())
+        }
+        val key = EditText(this).apply {
+            setHint(R.string.remote_usage_key)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSaveEnabled = false
+        }
+        val lastUpload = progress?.optLong("lastUpload")?.takeIf { it > 0 }?.let {
+            DateFormat.getDateTimeInstance().format(Date(it))
+        } ?: getString(R.string.remote_usage_never)
+        val lastError = UploadError.values().find { it.name == progress?.optString("lastError") }
+        val status = TextView(this).apply {
+            text = getString(
+                R.string.remote_usage_status,
+                lastUpload,
+                getString(lastError?.message ?: R.string.remote_usage_none),
+            )
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(context).apply { setText(R.string.remote_usage_explanation) })
+            addView(status)
+            addView(url)
+            addView(key)
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(R.string.remote_usage_title)
+            .setView(fields)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.remote_usage_enable, null)
+        if (config != null) {
+            builder.setNeutralButton(R.string.remote_usage_disable) { _, _ -> RemoteUsageWorker.disable(this) }
+        }
+        val dialog = builder.show()
+        val enable = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        enable.setOnClickListener {
+            val address = url.text.toString().trim()
+            val token = key.text.toString().trim()
+            val transport = try {
+                RemoteImportTransport(address)
+            } catch (_: IllegalArgumentException) {
+                url.error = getString(R.string.remote_usage_invalid)
+                return@setOnClickListener
+            }
+            if (!RemoteImportTransport.validApiKey(token)) {
+                key.error = getString(R.string.remote_usage_invalid)
+                return@setOnClickListener
+            }
+            enable.isEnabled = false
+            url.isEnabled = false
+            key.isEnabled = false
+            status.setText(R.string.remote_usage_checking)
+            lifecycleScope.launch {
+                val error = withContext(Dispatchers.IO) { transport.checkServer().uploadError(probe = true) }
+                if (!dialog.isShowing) return@launch
+                enable.isEnabled = true
+                url.isEnabled = true
+                key.isEnabled = true
+                if (error != null) {
+                    status.setText(error.message)
+                    return@launch
+                }
+                try {
+                    RemoteUsageWorker.enable(applicationContext, address, token)
+                    dialog.dismiss()
+                } catch (_: Exception) {
+                    status.setText(R.string.remote_usage_settings_error)
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -333,3 +434,9 @@ class SyncSettingsActivity : AppCompatActivity() {
         }
     }
 }
+
+internal const val REQUIRED_SAF_GRANT_FLAGS =
+    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+internal fun hasReadWritePersistableSafGrant(grantedFlags: Int): Boolean =
+    (grantedFlags and REQUIRED_SAF_GRANT_FLAGS) == REQUIRED_SAF_GRANT_FLAGS
